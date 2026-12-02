@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Loop &amp; Pint</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a friendly club-run planner, quick to use on a phone
+   IDEA: a pub chalkboard beside an OS map
+   PICTURE: the live map with the loop drawn in red
+   COLOUR and TYPE: white, near-black ink, one red for the route; Archivo
+   LAYOUT: map first, controls beneath on a phone; side panel on desktop */
+:root{--bg:#fff;--ink:#1c1b1a;--soft:#f1f0ee;--line:#d9d6d2;--red:#e0402a;--mute:#6b6862}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif}
+.app{display:grid;grid-template-columns:380px 1fr;height:100%}
+.panel{grid-column:1;grid-row:1;padding:22px 22px 30px;overflow-y:auto;border-right:1px solid var(--line)}
+#map{grid-column:2;grid-row:1;height:100%;min-height:320px;background:var(--soft)}
+#nomap{padding:24px;font-weight:600}
+h1{font-size:32px;line-height:1.05;margin:0 0 4px;font-weight:800}
+.sub{color:var(--mute);margin:0 0 20px}
+label{display:block;font-weight:600;font-size:14px;margin:14px 0 6px}
+input,select,button{font:inherit;font-size:16px;min-height:44px;border-radius:10px}
+input,select{width:100%;padding:8px 12px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+input:focus,select:focus,button:focus-visible{outline:3px solid var(--red);outline-offset:1px}
+.row{display:flex;gap:8px}.row>*{flex:1}
+button{border:0;padding:0 16px;cursor:pointer;font-weight:600;background:var(--soft);color:var(--ink)}
+button.go{background:var(--red);color:#fff;width:100%;margin-top:20px;font-size:17px}
+button:disabled{opacity:.5;cursor:wait}
+.seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg button{flex:1;border-radius:0;background:var(--bg)}
+.seg button[aria-pressed=true]{background:var(--ink);color:#fff}
+#msg{margin-top:14px;color:var(--red);font-weight:600;min-height:1.5em}
+.card{margin-top:18px;padding:18px;background:var(--soft);border-radius:14px;display:none}
+.card.on{display:block}
+.big{font-size:44px;font-weight:800;line-height:1}
+.big small{font-size:18px;font-weight:600;color:var(--mute)}
+.stop{margin-top:12px;font-weight:600}
+.meta{color:var(--mute);font-size:14px;margin-top:4px}
+.again{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}.again button{flex:1 1 140px}
+.note{font-size:13px;color:var(--mute);margin-top:22px}
+@media(max-width:760px){
+ .app{grid-template-columns:1fr;grid-template-rows:52vh auto;height:auto}
+ #map{grid-column:1;grid-row:1;height:52vh}.panel{grid-column:1;grid-row:2;border:0}
+}
+@media(prefers-reduced-motion:no-preference){.card.on{animation:up .25s ease-out}@keyframes up{from{opacity:0;transform:translateY(6px)}}}
+</style>
+</head>
+<body>
+<div class="app">
+ <div id="map" aria-label="Route map"></div>
+ <div class="panel">
+  <h1>Loop &amp; Pint</h1>
+  <p class="sub">A run of exactly your distance, with a pub or café on the way.</p>
+
+  <label for="where">Start</label>
+  <div class="row">
+   <input id="where" placeholder="Postcode or place" autocomplete="postal-code">
+   <button id="find" style="flex:0 0 auto">Find</button>
+  </div>
+  <div class="row" style="margin-top:8px"><button id="locate">Use my location</button></div>
+  <div class="meta">Or tap the map to set the start.</div>
+
+  <label for="dist">Distance</label>
+  <div class="row">
+   <input id="dist" type="number" inputmode="decimal" min="1" max="40" step="0.5" value="10">
+   <select id="unit" style="flex:0 0 90px" aria-label="Units"><option value="mi">miles</option><option value="km">km</option></select>
+  </div>
+
+  <label for="stop">Stop at</label>
+  <select id="stop">
+   <option value="pub">A pub</option>
+   <option value="cafe">A café</option>
+   <option value="restaurant">A restaurant</option>
+   <option value="none">No stop, just a loop</option>
+  </select>
+
+  <label id="modeL">Where</label>
+  <div class="seg" role="group" aria-labelledby="modeL">
+   <button id="mFinish" aria-pressed="true">Finish there</button>
+   <button id="mHalf" aria-pressed="false">Halfway</button>
+  </div>
+
+  <button class="go" id="go">Plan my route</button>
+  <div id="msg" role="status"></div>
+
+  <div class="card" id="card">
+   <div class="big" id="total"></div>
+   <div class="meta" id="acc"></div>
+   <div class="stop" id="stopName"></div>
+   <div class="meta" id="stopMeta"></div>
+   <div class="again">
+    <button id="otherStop">Different stop</button>
+    <button id="otherRoute">Different route</button>
+    <button id="gpx">Download GPX</button>
+   </div>
+  </div>
+
+  <p class="note">Prototype. Routes use OpenStreetMap footpath routing, so they follow paths and trails as well as roads. Places and opening hours come from OpenStreetMap and may be out of date, so check before you rely on a stop. Turning points can occasionally add a short dead-end spur, so check the line on the map before you go.</p>
+ </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+if(!window.L){document.getElementById('map').innerHTML='<div id="nomap">The map couldn’t load here. This preview blocks outside map services, so open the file in Chrome or Safari instead.</div>'}
+else{
+const $=id=>document.getElementById(id);
+const FOOT='https://routing.openstreetmap.de/routed-foot/route/v1/driving/';
+const BACKUP='https://router.project-osrm.org/route/v1/foot/';
+const TYPES={pub:'^(pub|bar)$',cafe:'^cafe$',restaurant:'^restaurant$'};
+let start=null,mode='finish',seed=0,venueIdx=0,venueCache={key:'',list:[]},last=null;
+
+const map=L.map('map').setView([54.5,-3],6);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+const layer=L.layerGroup().addTo(map);
+let startMarker=null;
+
+const rad=d=>d*Math.PI/180,deg=r=>r*180/Math.PI;
+function dest(p,brg,d){const R=6371000,a=d/R,t=rad(brg),f1=rad(p[0]),l1=rad(p[1]);
+ const f2=Math.asin(Math.sin(f1)*Math.cos(a)+Math.cos(f1)*Math.sin(a)*Math.cos(t));
+ const l2=l1+Math.atan2(Math.sin(t)*Math.sin(a)*Math.cos(f1),Math.cos(a)-Math.sin(f1)*Math.sin(f2));
+ return[deg(f2),deg(l2)]}
+function hav(p,q){const R=6371000,df=rad(q[0]-p[0]),dl=rad(q[1]-p[1]);
+ const h=Math.sin(df/2)**2+Math.cos(rad(p[0]))*Math.cos(rad(q[0]))*Math.sin(dl/2)**2;return 2*R*Math.asin(Math.sqrt(h))}
+function bearing(p,q){const y=Math.sin(rad(q[1]-p[1]))*Math.cos(rad(q[0]));
+ const x=Math.cos(rad(p[0]))*Math.sin(rad(q[0]))-Math.sin(rad(p[0]))*Math.cos(rad(q[0]))*Math.cos(rad(q[1]-p[1]));
+ return(deg(Math.atan2(y,x))+360)%360}
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const unitM=()=>$('unit').value==='mi'?1609.344:1000;
+const fmt=m=>(m/unitM()).toFixed(2)+' '+$('unit').value;
+function msg(t){$('msg').textContent=t||''}
+
+function setStart(p,label){
+ start=p;venueCache.key='';
+ if(startMarker)startMarker.remove();
+ startMarker=L.circleMarker(p,{radius:9,color:'#1c1b1a',weight:3,fillColor:'#fff',fillOpacity:1}).addTo(map).bindTooltip(label||'Start');
+ map.setView(p,14);msg('');
+}
+
+async function geocode(q){
+ const pc=q.replace(/\s+/g,'');
+ if(/^[A-Za-z]{1,2}\d[A-Za-z\d]?\d[A-Za-z]{2}$/.test(pc)){
+  const r=await fetch('https://api.postcodes.io/postcodes/'+encodeURIComponent(pc));
+  if(r.ok){const j=await r.json();return[j.result.latitude,j.result.longitude]}
+ }
+ const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=gb&q='+encodeURIComponent(q));
+ const j=await r.json();
+ if(!j.length)throw new Error('Couldn’t find that place.');
+ return[+j[0].lat,+j[0].lon];
+}
+
+async function route(pts){
+ const path=pts.map(p=>p[1].toFixed(6)+','+p[0].toFixed(6)).join(';');
+ for(const base of[FOOT,BACKUP]){
+  try{
+   const r=await fetch(base+path+'?overview=full&geometries=geojson');
+   if(!r.ok)continue;
+   const j=await r.json();
+   if(j.code!=='Ok')continue;
+   const rt=j.routes[0];
+   return{d:rt.distance,coords:rt.geometry.coordinates,legs:rt.legs.map(l=>l.distance),foot:base===FOOT};
+  }catch(e){}
+ }
+ throw new Error('The routing service didn’t answer. Try again in a moment.');
+}
+
+async function venues(type,radius){
+ const key=type+start.join()+Math.round(radius);
+ if(venueCache.key===key)return venueCache.list;
+ const q=`[out:json][timeout:25];nwr["amenity"~"${TYPES[type]}"]["name"](around:${Math.round(radius)},${start[0]},${start[1]});out center tags 300;`;
+ let j=null;
+ for(const ep of['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter']){
+  try{const r=await fetch(ep,{method:'POST',body:'data='+encodeURIComponent(q)});if(r.ok){j=await r.json();break}}catch(e){}
+ }
+ if(!j)throw new Error('The place finder is busy. Try again in a minute.');
+ const list=j.elements.map(e=>({name:e.tags.name,p:[e.lat??e.center?.lat,e.lon??e.center?.lon],tags:e.tags}))
+  .filter(v=>v.p[0]!=null).map(v=>({...v,r:hav(start,v.p)}));
+ venueCache={key,list};
+ return list;
+}
+
+// Loop out on two bearings and back to `end`; scale the size until the distance matches.
+async function shapeLoop(D,end,brg){
+ let s=D/4.1,best=null;
+ for(let i=0;i<7;i++){
+  const res=await route([start,dest(start,brg-35,s),dest(start,brg+35,s),end]);
+  if(!best||Math.abs(res.d-D)<Math.abs(best.d-D))best=res;
+  if(Math.abs(res.d-D)/D<0.012)break;
+  s*=Math.pow(D/res.d,0.9);
+ }
+ return best;
+}
+
+async function finishAt(D,type){
+ const near=Math.max(600,Math.min(1600,D*0.12));
+ const list=(await venues(type,near)).sort((a,b)=>a.r-b.r);
+ if(!list.length)throw new Error('Nothing found within '+fmt(near)+' of the start. Try “Halfway” or another kind of stop.');
+ const v=list[venueIdx%list.length];
+ const brg=(bearing(start,v.p)+180+seed*67)%360;
+ const res=await shapeLoop(D,v.p,brg);
+ return{...res,venue:v,at:null,home:v.r};
+}
+
+async function halfway(D,type){
+ const target=D*0.32;
+ const list=(await venues(type,Math.min(15000,D*0.45))).filter(v=>v.r>D*0.18&&v.r<D*0.42)
+  .sort((a,b)=>Math.abs(a.r-target)-Math.abs(b.r-target));
+ if(!list.length)throw new Error('No stops at a sensible halfway distance. Try a different distance or stop type.');
+ let overall=null;
+ for(let k=0;k<3;k++){
+  const v=list[(venueIdx+k)%list.length],b=bearing(start,v.p);
+  let lo=4,hi=80,best=null;
+  for(let i=0;i<7;i++){
+   const th=(lo+hi)/2,side=v.r*0.55;
+   const res=await route([start,dest(start,b-th,side),v.p,dest(start,b+th,side),start]);
+   res.venue=v;res.at=res.legs[0]+res.legs[1];
+   if(!best||Math.abs(res.d-D)<Math.abs(best.d-D))best=res;
+   if(Math.abs(res.d-D)/D<0.012)break;
+   if(res.d<D)lo=th;else hi=th;
+  }
+  if(!overall||Math.abs(best.d-D)<Math.abs(overall.d-D))overall=best;
+  if(Math.abs(overall.d-D)/D<0.03)break;
+ }
+ return overall;
+}
+
+function show(res,D,type){
+ layer.clearLayers();
+ const line=L.polyline(res.coords.map(c=>[c[1],c[0]]),{color:'#e0402a',weight:5,opacity:.9}).addTo(layer);
+ map.fitBounds(line.getBounds(),{padding:[24,24]});
+ $('total').innerHTML=esc((res.d/unitM()).toFixed(2))+' <small>'+esc($('unit').value)+'</small>';
+ const off=(res.d-D)/D*100;
+ $('acc').textContent=(Math.abs(off)<0.5?'Spot on':(off>0?'+':'')+off.toFixed(1)+'% vs your '+fmt(D))+(res.foot?' · footpath routing':' · road routing only (footpath service unavailable)');
+ if(res.venue){
+  const v=res.venue,t=v.tags;
+  L.circleMarker(v.p,{radius:10,color:'#fff',weight:3,fillColor:'#e0402a',fillOpacity:1}).addTo(layer).bindPopup(esc(v.name));
+  $('stopName').textContent=v.name;
+  const bits=[res.at!=null?'At '+fmt(res.at)+' in':'Finish here · '+fmt(res.home)+' from the start in a straight line'];
+  if(t.opening_hours)bits.push('Hours: '+t.opening_hours);
+  if(t.food==='yes'||t.cuisine)bits.push('Food'+(t.cuisine?': '+t.cuisine.replace(/;/g,', '):''));
+  if(t.dog==='yes')bits.push('Dog-friendly');
+  if(t.outdoor_seating==='yes'||t.beer_garden==='yes')bits.push('Outdoor seating');
+  $('stopMeta').textContent=bits.join(' · ');
+  $('otherStop').hidden=false;
+ }else{$('stopName').textContent='Back to the start';$('stopMeta').textContent='';$('otherStop').hidden=true}
+ $('card').classList.add('on');
+ last={...res,type};
+}
+
+async function plan(){
+ if(!start){msg('Set a start point first.');return}
+ const D=parseFloat($('dist').value)*unitM();
+ if(!(D>=1000&&D<=70000)){msg('Pick a distance between 1 km and 40 miles.');return}
+ const type=$('stop').value;
+ for(const b of document.querySelectorAll('button'))b.disabled=true;
+ msg('Planning… this takes a few seconds while the distance is tuned.');
+ try{
+  const res=type==='none'?await shapeLoop(D,start,(seed*67+20)%360):mode==='finish'?await finishAt(D,type):await halfway(D,type);
+  show(res,D,type);msg('');
+ }catch(e){msg(e.message)}
+ finally{for(const b of document.querySelectorAll('button'))b.disabled=false}
+}
+
+function gpx(){
+ if(!last)return;
+ const name=last.venue?'Loop via '+last.venue.name:'Loop';
+ const wpt=last.venue?`<wpt lat="${last.venue.p[0]}" lon="${last.venue.p[1]}"><name>${esc(last.venue.name)}</name></wpt>`:'';
+ const pts=last.coords.map(c=>`<trkpt lat="${c[1]}" lon="${c[0]}"/>`).join('');
+ const xml=`<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Loop and Pint" xmlns="http://www.topografix.com/GPX/1/1">${wpt}<trk><name>${esc(name)}</name><trkseg>${pts}</trkseg></trk></gpx>`;
+ const a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([xml],{type:'application/gpx+xml'}));
+ a.download=name.replace(/[^\w ]+/g,'').trim().replace(/\s+/g,'-')+'.gpx';
+ document.body.appendChild(a);a.click();a.remove();
+}
+
+$('find').onclick=async()=>{const q=$('where').value.trim();if(!q)return;try{setStart(await geocode(q),q)}catch(e){msg(e.message)}};
+$('where').addEventListener('keydown',e=>{if(e.key==='Enter')$('find').click()});
+$('locate').onclick=()=>{
+ if(!navigator.geolocation){msg('Location isn’t available in this browser.');return}
+ msg('Finding you…');
+ navigator.geolocation.getCurrentPosition(p=>setStart([p.coords.latitude,p.coords.longitude],'You'),()=>msg('Couldn’t get your location. Type a postcode instead.'),{enableHighAccuracy:true,timeout:10000});
+};
+map.on('click',e=>setStart([e.latlng.lat,e.latlng.lng],'Start'));
+for(const[id,m]of[['mFinish','finish'],['mHalf','halfway']])$(id).onclick=()=>{mode=m;$('mFinish').setAttribute('aria-pressed',m==='finish');$('mHalf').setAttribute('aria-pressed',m==='halfway')};
+$('stop').onchange=()=>{venueIdx=0;venueCache.key=''};
+$('go').onclick=()=>{venueIdx=0;seed=0;plan()};
+$('otherStop').onclick=()=>{venueIdx++;plan()};
+$('otherRoute').onclick=()=>{seed++;if(mode==='halfway'&&$('stop').value!=='none')venueIdx++;plan()};
+$('gpx').onclick=gpx;
+}
+</script>
+</body>
+</html>
