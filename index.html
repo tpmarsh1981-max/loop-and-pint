@@ -153,17 +153,25 @@ async function geocode(q){
  return[+j[0].lat,+j[0].lon];
 }
 
+const routeCache=new Map();
+async function getJSON(url,ms,init={}){
+ const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);
+ try{const r=await fetch(url,{...init,signal:ac.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}
+ finally{clearTimeout(t)}
+}
 async function route(pts){
  const path=pts.map(p=>p[1].toFixed(6)+','+p[0].toFixed(6)).join(';');
- for(const base of[FOOT,BACKUP]){
-  try{
-   const r=await fetch(base+path+'?overview=full&geometries=geojson');
-   if(!r.ok)continue;
-   const j=await r.json();
-   if(j.code!=='Ok')continue;
-   const rt=j.routes[0];
-   return{d:rt.distance,coords:rt.geometry.coordinates,legs:rt.legs.map(l=>l.distance),foot:base===FOOT};
-  }catch(e){}
+ if(routeCache.has(path))return routeCache.get(path);
+ for(const[base,tries]of[[FOOT,2],[BACKUP,1]]){
+  for(let a=0;a<tries;a++){
+   try{
+    const j=await getJSON(base+path+'?overview=full&geometries=geojson',15000);
+    if(j.code!=='Ok')break;
+    const rt=j.routes[0];
+    const out={d:rt.distance,coords:rt.geometry.coordinates,legs:rt.legs.map(l=>l.distance),foot:base===FOOT};
+    routeCache.set(path,out);return out;
+   }catch(e){if(a+1<tries)await new Promise(r=>setTimeout(r,800))}
+  }
  }
  throw new Error('The routing service didn’t answer. Try again in a moment.');
 }
@@ -171,10 +179,10 @@ async function route(pts){
 async function venues(type,radius){
  const key=type+start.join()+Math.round(radius);
  if(venueCache.key===key)return venueCache.list;
- const q=`[out:json][timeout:25];nwr["amenity"~"${TYPES[type]}"]["name"](around:${Math.round(radius)},${start[0]},${start[1]});out center tags 300;`;
+ const q=`[out:json][timeout:15];nwr["amenity"~"${TYPES[type]}"]["name"](around:${Math.round(radius)},${start[0]},${start[1]});out center tags 300;`;
  let j=null;
  for(const ep of['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter']){
-  try{const r=await fetch(ep,{method:'POST',body:'data='+encodeURIComponent(q)});if(r.ok){j=await r.json();break}}catch(e){}
+  try{j=await getJSON(ep,20000,{method:'POST',body:'data='+encodeURIComponent(q)});break}catch(e){}
  }
  if(!j)throw new Error('The place finder is busy. Try again in a minute.');
  const list=j.elements.map(e=>({name:e.tags.name,p:[e.lat??e.center?.lat,e.lon??e.center?.lon],tags:e.tags}))
@@ -246,28 +254,37 @@ async function build(opt,r,D){
 function sizeFor(opt,D,f){let r=D/(TAU*f);for(let i=0;i<2;i++)r*=D/(f*circleWaypoints(r,opt).geom);return r}
 
 async function planLoops(D,cands){
- let f=1.3;const first=[];
- for(let i=0;i<cands.length;i++){
-  msg(`Trying loop shape ${i+1} of ${cands.length}…`);
-  try{const b=await build(cands[i],sizeFor(cands[i],D,f),D);if(b.geom>0)f=Math.min(2,Math.max(1,0.5*f+0.5*b.d/b.geom));first.push(b)}catch(e){}
- }
+ const long=D>16000,tol=long?0.02:0.012;
+ cands=cands.slice(0,long?4:6);
+ let f=1.3,done=0;const first=[];
+ const runOne=async opt=>{
+  try{const b=await build(opt,sizeFor(opt,D,f),D);first.push(b);if(b.geom>0)f=Math.min(2,Math.max(1,0.5*f+0.5*b.d/b.geom))}catch(e){}
+  finally{msg(`Tried ${++done} of ${cands.length} loop shapes…`)}
+ };
+ msg(`Trying ${cands.length} loop shapes…`);
+ await runOne(cands[0]);                       // first one calibrates the size estimate
+ const rest=cands.slice(1);
+ for(let i=0;i<rest.length;i+=3)await Promise.all(rest.slice(i,i+3).map(runOne));
  if(!first.length)throw new Error('The routing service didn’t answer. Try again in a moment.');
  const score=b=>b.rep+0.5*Math.abs(b.d-D)/D;
  first.sort((a,b)=>score(a)-score(b));
- const tuned=[];
- for(let k=0;k<Math.min(2,first.length);k++){
-  msg(`Fine-tuning the distance (${k+1} of ${Math.min(2,first.length)})…`);
-  let best=first[k],cur=first[k],r=first[k].r;
-  for(let i=0;i<4&&Math.abs(best.d-D)/D>0.012;i++){
-   r*=Math.pow(D/cur.d,0.9);
-   try{cur=await build(first[k].opt,r,D)}catch(e){break}
-   if(Math.abs(cur.d-D)<Math.abs(best.d-D))best=cur;
+ show(first[0],D);                              // show the best rough loop straight away
+ const nTune=Math.min(long?1:2,first.length),tuned=[];
+ for(let k=0;k<nTune;k++){
+  msg(`Fine-tuning the distance${nTune>1?` (${k+1} of ${nTune})`:''}…`);
+  let best=first[k],cur=first[k],prev=null;
+  for(let i=0;i<3&&Math.abs(best.d-D)/D>tol;i++){
+   let r=prev&&Math.abs(cur.d-prev.d)>1?cur.r+(D-cur.d)*(cur.r-prev.r)/(cur.d-prev.d):cur.r*D/cur.d;
+   r=Math.max(cur.r*0.5,Math.min(cur.r*1.8,r));
+   let n;try{n=await build(first[k].opt,r,D)}catch(e){break}
+   prev=cur;cur=n;
+   if(Math.abs(cur.d-D)<Math.abs(best.d-D)){best=cur;if(k===0)show(best,D)}
   }
   tuned.push(best);
  }
  const ok=tuned.filter(b=>Math.abs(b.d-D)/D<0.03);
  const ranked=ok.length?ok.sort((a,b)=>a.rep-b.rep).concat(tuned.filter(b=>!ok.includes(b))):tuned.sort((a,b)=>Math.abs(a.d-D)-Math.abs(b.d-D));
- return ranked.concat(first.slice(2).filter(b=>Math.abs(b.d-D)/D<0.05));
+ return ranked.concat(first.slice(nTune).filter(b=>Math.abs(b.d-D)/D<0.05));
 }
 
 function atDist(c,p){let bi=0,bd=Infinity;c.forEach((q,i)=>{const d=hav([q[1],q[0]],p);if(d<bd){bd=d;bi=i}});return lenLL(c,0,bi)}
